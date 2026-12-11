@@ -40,9 +40,9 @@ Example (library use, no CLI):
     new_bytes, stats = Repacker(fs).build({"/etc/issue": b"patched\\n"})
 """
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
-from .analyzer import analyze, AnalysisReport
+from .analyzer import analyze, AnalysisReport, format_summary
 from .reconstruct import ReconstructionReport
 from .repacker import Repacker, RepackStats
 from .compare import ComparisonReport
@@ -51,7 +51,7 @@ from .directory_diff import DirectoryDiff, DiffEntry, Status
 
 __all__ = [
     "__version__",
-    "analyze", "AnalysisReport",
+    "analyze", "AnalysisReport", "format_summary",
     "ReconstructionReport",
     "Repacker", "RepackStats",
     "ComparisonReport",

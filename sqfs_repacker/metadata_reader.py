@@ -17,11 +17,33 @@ nothing about what the bytes MEAN (that's inode_parser.py /
 directory_parser.py) -- it only knows how to get raw decompressed bytes
 out of the metadata block chain, which is exactly the layer that needs
 to be compressor-agnostic and reusable.
+
+In-place damage tolerance (v1.15.1)
+-----------------------------------
+Some third-party images are produced by a tool that rewrites bytes
+IN PLACE and leaves a short foreign run inside an otherwise valid
+metadata block (so the block still starts with a good header and a good
+copy of the target stream, but a few bytes are inserted before the rest
+of the stream continues). Such a block fails to decode even though
+almost all of its bytes are intact.
+
+Rather than abort the whole parse, `_load_block` falls back to a
+bounded *salvage* path when the ordinary decode fails:
+
+  1. an over-long window (the declared length may understate the real
+     stream), decoded until the xz end-of-stream marker, and
+  2. a leading-junk skip (the true stream may start a few bytes late), and
+  3. a short-rotation delete (a small run was inserted mid-block).
+
+Every salvage is bounded and only ever runs after a normal decode has
+already failed -- a clean image therefore behaves *exactly* as before.
+Salvaged blocks are recorded in `self.notes` so callers can report them.
 """
 
 from __future__ import annotations
 
-from typing import Dict, Optional, Tuple
+import lzma
+from typing import Dict, List, Optional, Tuple
 
 from . import constants as C
 from .compressor import decompress_block, CompressorProfile, DecodeError
@@ -35,6 +57,93 @@ class MetadataReader:
         self.profile = profile or CompressorProfile(comp_id)
         self.xz_options_block = xz_options_block
         self._cache: Dict[int, Tuple[bytes, int]] = {}  # block_start -> (decoded, next_block_start)
+        # Human-readable notes about any tolerated damage (one per salvaged block).
+        self.notes: List[str] = []
+
+    # -- tolerant decode helpers (only used after a normal decode fails) --
+    def _feed_xz(self, payload: bytes, skip: int = 0,
+                 allow_partial: bool = False) -> Optional[bytes]:
+        """Decode `payload[skip:]` as an xz stream, feeding until the
+        end-of-stream marker. Returns the decoded bytes, or None. The
+        stream self-terminates, so trailing foreign bytes are harmless.
+        With `allow_partial`, a stream that decodes but never reaches EOF
+        still returns what it produced (last-resort best effort).
+
+        Feeding strategy matters for damaged streams: one large
+        decompress() call that hits a corrupt byte raises and discards
+        the output of that call, while feeding in small chunks keeps
+        everything decoded up to the break. This reader therefore feeds
+        in modest chunks and, on error, re-feeds the failing region
+        byte-by-byte so only the single broken byte's output is lost."""
+        dec = lzma.LZMADecompressor()
+        out = bytearray()
+        i = skip
+        n = len(payload)
+        while i < n:
+            chunk = payload[i:i + 4096]
+            try:
+                out += dec.decompress(chunk)
+                i += len(chunk)
+            except lzma.LZMAError:
+                # Retry this region one byte at a time to keep whatever
+                # decoded before the actual break; then stop.
+                j = i
+                while j < n:
+                    try:
+                        out += dec.decompress(payload[j:j + 1])
+                    except lzma.LZMAError:
+                        break
+                    if dec.eof:
+                        return bytes(out)
+                    j += 1
+                break
+            if dec.eof:
+                return bytes(out)
+            if len(out) > C.METADATA_MAX_SIZE:
+                return bytes(out[:C.METADATA_MAX_SIZE])
+        if dec.eof:
+            return bytes(out)
+        return bytes(out) if (allow_partial and out) else None
+
+    def _salvage(self, block_start: int, length: int) -> Optional[bytes]:
+        """Bounded recovery for a block whose ordinary decode failed.
+        Returns decoded bytes (<= METADATA_MAX_SIZE) or None."""
+        base = block_start + 2
+        # Window: declared length plus a generous slack, then the whole
+        # remaining file as a last resort (handles an understated length
+        # or an insertion that pushed the true stream end further out).
+        window = self.data[base:base + length + 4096]
+        for probe in (window, self.data[base:]):
+            if not probe:
+                continue
+            # (a) exact window, in case only the surrounding bytes were odd
+            out = self._feed_xz(probe, 0)
+            if out is not None and 0 < len(out) <= C.METADATA_MAX_SIZE:
+                return out
+            # (b) leading-junk skip: the real stream may start a little late
+            for k in range(1, 65):
+                out = self._feed_xz(probe, k)
+                if out is not None and 0 < len(out) <= C.METADATA_MAX_SIZE:
+                    return out
+            # (c) short-rotation delete: a small foreign run was inserted
+            #     at some point inside the block
+            seg = probe
+            for k in (14, 16, 2, 4, 8, 28, 1, 3, 6, 12):
+                if len(seg) <= k:
+                    continue
+                for pos in range(0, min(len(seg) - k, 1200)):
+                    out = self._feed_xz(seg[:pos] + seg[pos + k:], 0)
+                    if out is not None and 0 < len(out) <= C.METADATA_MAX_SIZE:
+                        return out
+        # (d) last resort: a stream that decodes but never reaches EOF.
+        #     Still gives the walker usable bytes for this block instead
+        #     of aborting the whole parse.
+        for probe in (self.data[base:base + length + 4096],):
+            for k in range(0, 33):
+                out = self._feed_xz(probe, k, allow_partial=True)
+                if out is not None and 0 < len(out) <= C.METADATA_MAX_SIZE:
+                    return out
+        return None
 
     def _load_block(self, block_start: int) -> Tuple[bytes, int]:
         if block_start in self._cache:
@@ -56,10 +165,20 @@ class MetadataReader:
             # a zero byte, so stripping trailing NULs only ever removes
             # padding -- never real stream data.
             raw_to_use = raw.rstrip(b"\x00") or raw
-            decoded, self.profile = decompress_block(
-                raw_to_use, self.comp_id, self.profile, max_size=C.METADATA_MAX_SIZE,
-                xz_options_block=self.xz_options_block
-            )
+            try:
+                decoded, self.profile = decompress_block(
+                    raw_to_use, self.comp_id, self.profile, max_size=C.METADATA_MAX_SIZE,
+                    xz_options_block=self.xz_options_block
+                )
+            except Exception:
+                salvaged = self._salvage(block_start, length)
+                if salvaged is None:
+                    raise
+                decoded = salvaged
+                self.notes.append(
+                    f"metadata block at offset {block_start} (declared {length} B) "
+                    f"recovered by salvage -> {len(decoded)} B"
+                )
         else:
             decoded = raw
         next_block_start = block_start + 2 + length

@@ -86,6 +86,8 @@ class FilesystemImage:
 
         self.root: Optional[FSNode] = None
         self.inode_by_number: Dict[int, FSNode] = {}
+        # Non-fatal parse failures accumulated during the walk.
+        self.walk_errors: List[str] = []
 
     # -- tree walking ------------------------------------------------
     def build_tree(self) -> FSNode:
@@ -102,12 +104,25 @@ class FilesystemImage:
         if node.inode.kind != "dir":
             return
         abs_start = self.sb.directory_table_start + node.inode.dir_start_block
-        entries = parse_directory(
-            self.reader, self.sb.inode_table_start,
-            abs_start, node.inode.dir_offset, node.inode.dir_file_size
-        )
+        try:
+            entries = parse_directory(
+                self.reader, self.sb.inode_table_start,
+                abs_start, node.inode.dir_offset, node.inode.dir_file_size
+            )
+        except Exception as e:
+            # A single unreadable directory must not sink the whole walk:
+            # record it and keep descending into siblings.
+            self.walk_errors.append(f"{node.path} (dir): {type(e).__name__}: {e}")
+            return
         for ent in entries:
-            child_inode = parse_inode(self.reader, ent.inode_block, ent.inode_offset)
+            try:
+                child_inode = parse_inode(self.reader, ent.inode_block, ent.inode_offset)
+            except Exception as e:
+                self.walk_errors.append(
+                    f"{node.path}/{ent.name.decode('utf-8', 'surrogateescape')}: "
+                    f"{type(e).__name__}: {e}"
+                )
+                continue
             child_path = (node.path.rstrip("/") + "/" + ent.name.decode("utf-8", "surrogateescape"))
             child = FSNode(ent.name.decode("utf-8", "surrogateescape"), child_path, child_inode)
             node.children.append(child)

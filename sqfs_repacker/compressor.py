@@ -99,9 +99,13 @@ class CompressorProfile:
     # dictionary buffer (from the superblock compressor-options block,
     # usually == block_size or smaller) and pass it to xz_dec_run --
     # a stream whose declared dict exceeds that buffer fails with
-    # LZMA_BUF_ERROR. We detect the original image's dict size and reuse
-    # it when re-encoding. (None = not yet detected -> fall back to
-    # block_size.)
+    # LZMA_BUF_ERROR. Correct detection matters: the XZ block header stores
+    # the LZMA2 properties byte AFTER that filter's properties-SIZE VLI, and
+    # reading the wrong offset silently returned a 6 KiB dict for 128 KiB
+    # streams, costing ~6.5 KB per re-encoded block. Where a comp_opts block
+    # exists it is authoritative; otherwise this is the largest dict seen,
+    # capped at block_size (the no-comp_opts decoder buffer).
+    # (None = not yet detected -> fall back to block_size.)
     xz_dict_size: Optional[int] = None
 
     def to_dict(self) -> dict:
@@ -171,7 +175,8 @@ def _detect_xz_dict_size(raw: bytes) -> Optional[int]:
     pos = 12
     bhs = raw[pos]; pos += 1
     hdr_size = (bhs + 1) * 4
-    if len(raw) < pos + 1:
+    end = min(len(raw), 12 + hdr_size)
+    if pos >= end:
         return None
     flags = raw[pos]; pos += 1
     n_filters = (flags & 0x03) + 1
@@ -179,7 +184,7 @@ def _detect_xz_dict_size(raw: bytes) -> Optional[int]:
     def read_vli(p):
         value = 0
         shift = 0
-        while p < len(raw):
+        while p < end:
             b = raw[p]; p += 1
             value |= (b & 0x7F) << shift
             if not (b & 0x80):
@@ -189,30 +194,28 @@ def _detect_xz_dict_size(raw: bytes) -> Optional[int]:
                 return None, p
         return None, p
 
-    if flags & 0x80:  # compressed size present
+    # Block-header flags (XZ spec, .xz format, section 3.1.2):
+    #   bit 0x40 = compressed size field follows
+    #   bit 0x80 = uncompressed size field follows
+    if flags & 0x40:
         _, pos = read_vli(pos)
-    if flags & 0x40:  # uncompressed size present
+    if flags & 0x80:
         _, pos = read_vli(pos)
     for _ in range(n_filters):
-        if pos >= len(raw):
+        if pos >= end:
             return None
-        fid = raw[pos]; pos += 1
-        if fid == 0x21:  # LZMA2
-            if pos >= len(raw):
-                return None
+        fid, pos = read_vli(pos)
+        psize, pos = read_vli(pos)
+        if psize is None or pos + psize > end:
+            return None
+        if fid == 0x21 and psize >= 1:  # LZMA2: props = dict-size byte
             props = raw[pos]
             if props == 40:
                 return 0xFFFFFFFF
             if props > 40:
                 return None
             return (2 | (props & 1)) << (props // 2 + 11)
-        # unknown filter: skip its properties
-        if pos >= len(raw):
-            return None
-        psize = raw[pos]; pos += 1
         pos += psize
-        if pos > len(raw):
-            return None
     return None
 
 
@@ -340,6 +343,21 @@ def decompress_block(raw: bytes, comp_id: int, profile: CompressorProfile,
         return _decode_lzma_legacy(raw, profile, max_size)
 
     if comp_id == 4:  # XZ
+        # A compressor-options block, when the image has one, is AUTHORITATIVE:
+        # it is exactly what the device kernel and stock readers size their
+        # decode buffer from. Blocks may legitimately declare a smaller dict
+        # than it; nothing may declare a larger one. Remember it once so
+        # re-encoding never overshoots the buffer.
+        if xz_options_block and len(xz_options_block) >= 4:
+            opts_dict = struct.unpack("<I", xz_options_block[:4])[0]
+            if opts_dict and profile.xz_dict_size != opts_dict:
+                profile = CompressorProfile(
+                    comp_id=profile.comp_id, lzma_framing=profile.lzma_framing,
+                    lzma_lc=profile.lzma_lc, lzma_lp=profile.lzma_lp,
+                    lzma_pb=profile.lzma_pb, lzma_dict_size=profile.lzma_dict_size,
+                    xz_filters=profile.xz_filters, xz_check=profile.xz_check,
+                    xz_dict_size=opts_dict,
+                )
         try:
             decoded = lzma.decompress(raw, format=lzma.FORMAT_XZ)
             # Detect the original image's XZ check type from the stream
@@ -367,8 +385,20 @@ def decompress_block(raw: bytes, comp_id: int, profile: CompressorProfile,
             # with a larger dict (e.g. Python preset=9 -> 64MiB) produces
             # streams that embedded kernel XZ decoders (fixed buffer) and
             # squashfs-tools reject with LZMA_BUF_ERROR.
+            # Monotone: remember the LARGEST dictionary any block in this
+            # image declares, never a smaller one. Metadata blocks legitimately
+            # carry a small dict (e.g. 8 KiB) while data/fragment blocks carry
+            # the image-wide one (block_size). Taking whichever block happened
+            # to decode LAST made the profile oscillate, so re-encoded data
+            # blocks silently inherited the metadata dict and lost ratio.
+            # Without a comp_opts block the decoder sizes its dictionary from
+            # block_size, so block_size is the hard ceiling; never overshoot it.
             detected_dict = _detect_xz_dict_size(raw)
-            if detected_dict is not None and profile.xz_dict_size != detected_dict:
+            if not (xz_options_block and len(xz_options_block) >= 4):
+                if max_size and detected_dict is not None:
+                    detected_dict = min(detected_dict, max_size)
+            if detected_dict is not None and (profile.xz_dict_size is None
+                                              or detected_dict > profile.xz_dict_size):
                 profile = CompressorProfile(
                     comp_id=profile.comp_id,
                     lzma_framing=profile.lzma_framing,

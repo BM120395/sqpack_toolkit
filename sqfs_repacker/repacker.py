@@ -97,6 +97,10 @@ class RepackStats:
     # fragments that had to be re-encoded because their payload changed.
     fragments_consolidated: int = 0
     fragments_recompressed: int = 0
+    # Carried fragments whose in-place overwrite left the used payload
+    # byte-identical, so the ORIGINAL compressed block was copied through
+    # instead of re-encoded (the zero-growth path).
+    fragments_reused_verbatim: int = 0
     original_size: int = 0
     new_size: int = 0
     warnings: List[str] = field(default_factory=list)
@@ -110,9 +114,11 @@ class RepackStats:
     metadata_only_count: int = 0
 
     # -- spec-named aliases (kept alongside the original names above for
-    # backward compatibility with anything already parsing the JSON report)
-    fragments_consolidated: int = 0
-    fragments_recompressed: int = 0
+    # backward compatibility with anything already parsing the JSON report).
+    # NOTE: fragments_consolidated / fragments_recompressed /
+    # fragments_reused_verbatim are declared ABOVE, not re-declared here --
+    # re-declaring a dataclass field is legal but silently drops its
+    # position and default-value comment, which is how they drifted apart.
     export_table_rebuilt: bool = False
 
     @property
@@ -1038,16 +1044,50 @@ class Repacker:
         # ---- finalize fragments: emit carried + fresh payloads ------------
         # Dirty (appended-into) fragments are re-encoded once; untouched
         # carried fragments stay byte-verbatim from the source image.
+        #
+        # Verbatim stock-block reuse (zero-growth path): when an in-place
+        # overwrite leaves this fragment's used payload byte-identical to the
+        # ORIGINAL fragment's decompressed content, the original compressed
+        # block is still a valid encoding of it -- so copy those bytes through
+        # instead of re-encoding. That makes every shrink/equal-length edit
+        # cost exactly its own byte delta (plus table slack), never an encoder
+        # artefact. Only valid when the output codec is unchanged (a codec
+        # switch must re-encode: the superblock would name a codec the block
+        # is not in).
+        codec_unchanged = (self.comp_id == self.sb.compression)
         for orig_idx, cf in carried_fragments.items():
             if orig_idx not in used_fragments:
                 continue   # buffer created for a failed pack; original is droppable
             new_idx = used_fragments[orig_idx]
             if cf["dirty"]:
-                body, is_compressed = encode_block(
-                    bytes(cf["payload"][:cf["used"]]), self.comp_id, self.profile)
-                off = place_bytes(body)
-                new_fragment_entries[new_idx] = (off, len(body), not is_compressed)
-                stats.fragments_recompressed += 1
+                orig_off0, orig_size0, orig_unc0 = self.fs.fragment_table[orig_idx]
+                payload = bytes(cf["payload"][:cf["used"]])
+                reused_verbatim = False
+                if codec_unchanged and not orig_unc0:
+                    try:
+                        orig_dec = decompress_block(
+                            self.data[orig_off0: orig_off0 + orig_size0],
+                            self.sb.compression, self.profile,
+                            max_size=self.sb.block_size,
+                            xz_options_block=self.fs.xz_options_block)
+                        orig_dec = orig_dec[0] if isinstance(orig_dec, tuple) else orig_dec
+                        reused_verbatim = (orig_dec[:len(payload)] == payload)
+                    except Exception:
+                        reused_verbatim = False
+                if reused_verbatim:
+                    if orig_off0 in reused_block_offsets:
+                        off = reused_block_offsets[orig_off0]
+                    else:
+                        off = place_bytes(self.data[orig_off0: orig_off0 + orig_size0])
+                        reused_block_offsets[orig_off0] = off
+                    new_fragment_entries[new_idx] = (off, orig_size0, orig_unc0)
+                    stats.fragments_reused_verbatim += 1
+                else:
+                    body, is_compressed = encode_block(
+                        payload, self.comp_id, self.profile)
+                    off = place_bytes(body)
+                    new_fragment_entries[new_idx] = (off, len(body), not is_compressed)
+                    stats.fragments_recompressed += 1
             else:
                 orig_off, orig_size, orig_unc = self.fs.fragment_table[orig_idx]
                 if orig_off in reused_block_offsets:
@@ -1519,6 +1559,7 @@ def format_forensic_log(stats: "RepackStats", source_path: str, output_path: str
     a(f"  fragments reused verbatim                            : {stats.fragments_reused}")
     a(f"  fragments consolidated (tails merged into originals) : {stats.fragments_consolidated}")
     a(f"  fragments recompressed (carried, payload changed)    : {stats.fragments_recompressed}")
+    a(f"  fragments reused verbatim (stock block copied)       : {stats.fragments_reused_verbatim}")
     a(f"  fragments newly compressed                           : {stats.fragments_new}")
     a(f"  fragments dropped (no longer referenced)             : {stats.fragments_dropped}")
     a(f"  export table (NFS lookup)                            : "

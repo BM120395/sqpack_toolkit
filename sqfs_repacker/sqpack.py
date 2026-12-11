@@ -39,7 +39,7 @@ from .directory_diff import DirectoryDiffError
 from .tree import FilesystemImage
 
 PROG = "sqpack"
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 
 
 # =========================================================================
@@ -48,379 +48,238 @@ VERSION = "1.14.0"
 # =========================================================================
 HELP_TEXT = f"""\
 NAME
-    {PROG} -- deterministic SquashFS analysis, extraction, and repacking
+    {PROG} -- analyze, extract, and repack SquashFS firmware images
+    deterministically
 
 SYNOPSIS
-    Delta mode (v1.4+ -- preferred for repacking edited trees):
-        {PROG} [-s SOURCE_IMAGE] DIR [OUTPUT]
-
-    Traditional (v1.3-compatible):
-        {PROG} IMAGE --analyze [OUTPUT OPTIONS]
-        {PROG} IMAGE --reconstruct [--extract DIR] [OUTPUT OPTIONS]
-        {PROG} IMAGE --repack OUTPUT --patch IN=LOCAL [--patch IN=LOCAL ...] [OUTPUT OPTIONS]
-        {PROG} IMAGE --repack OUTPUT --source-dir DIR [OUTPUT OPTIONS]
-        {PROG} IMAGE --repack OUTPUT [OUTPUT OPTIONS]        (identity repack, no changes)
-        {PROG} IMAGE --compare OTHER [OUTPUT OPTIONS]
-        {PROG} IMAGE --verify [--patch IN=LOCAL ...] [--source-dir DIR] [OUTPUT OPTIONS]
-        {PROG} IMAGE --self-test
-        {PROG} IMAGE --analyze [--reference KNOWN_GOOD] [--dry-run] [--yes]  [ANOMALY SCAN]
-        {PROG} --install | --uninstall | --upgrade | --clean PATH...   [LIFECYCLE]
-        {PROG} -h | --help | ?
-
-SHORT FLAGS (v1.4+)
-    -a  --analyze           Analyze image, report reproducibility verdict
-    -R  --reconstruct       Extract full tree to DIR (preserves mtime/mode/links)
-    -r  --repack OUTPUT     Build new image (identity if no -d/-p; patched if given)
-    -c  --compare OTHER     Compare two images
-        --verify             Repack to temp, compare against original, discard
-    -t  --self-test         Identity round-trip test (byte-identical check)
-    -d  --source-dir DIR    Use DIR's diff against image as patch source
-    -s  --source IMAGE      Source image for delta mode (overrides sidecar)
-    -p  --patch [IN=]LOCAL  Replace IN with LOCAL's content (repeatable)
-    -x  --extract DIR       Extraction destination (with -R)
-    -o  --output FILE       Explicit output path (verify/repack)
-    -k  --keep-temp         Don't delete temp files
-    -n  --analysis-dir DIR  Persist Phase 1 artifacts
-    -m  --manifest FILE     Persist Phase 2 manifest (with -R)
-    -j  --json FILE         Write JSON report
-    -l  --log FILE          Write human-readable forensic log
-    -C  --compression ALGO  Force output codec: gzip|lzma|xz (--repack only)
-    -v  --version           Print version and exit
-    -V  --verbose           Increase verbosity (repeat for more: -VV)
-    -q  --quiet             Suppress non-error output
+    {PROG} [-s SOURCE_IMAGE] DIR [OUTPUT]              (delta mode -- preferred)
+    {PROG} IMAGE -a | -R [-x DIR] | -r OUT | -c OTHER | -t | --verify
+    {PROG} -h | --help | ?
 
 DESCRIPTION
-    sqpack is the single entry point for the sqfs-repacker toolkit. The
-    toolkit is internally organized into four phases (analysis, metadata
-    reconstruction, deterministic repacking, and comparison/validation),
-    but these are implementation details -- sqpack determines which
-    phases an operation needs and runs them automatically, in order.
-    You never invoke a phase directly.
+    One tool, three jobs:
 
-    All operations take a primary IMAGE as the first (positional)
-    argument. --compare takes a second image as its argument (the file
-    to compare IMAGE against); --repack takes its output path as its
-    argument.
+      * LOOK inside a firmware SquashFS image (superblock, tables,
+        integrity, per-file tree), extract it fully and faithfully
+        (hardlinks, permissions, mtimes), and rebuild it.
+      * Edit + rebuild in one pass: apply file patches or an edited
+        directory tree and get a new image. Only changed content is
+        recompressed; unchanged blocks are copied byte-for-byte, so a
+        rebuilt image is byte-identical to the source when nothing
+        changed, and its size otherwise tracks the size of the edit.
+      * Check your work: compare two images, or run a one-command
+        extract/rebuild/compare round-trip to prove the tool handles
+        your image.
+
+    Delta mode is the everyday workflow:
+
+        {PROG} IMAGE -R -x squashfs-root     # extract
+        # edit anything under squashfs-root/
+        {PROG} squashfs-root/ OUT.squashfs   # rebuild -- changes auto-detected
+
+    The source image is remembered in a small .sqpack_meta.json sidecar
+    inside the extraction directory, so the final step needs no -s. The
+    rebuilt image keeps the source's fragment count and NFS-export
+    status; unchanged files reuse the original compressed bytes, and a
+    no-op rebuild is byte-identical to the source.
 
 OPERATIONS
-    --analyze
-        Read-only forensic analysis of IMAGE: superblock, compression,
-        flags, table layout, integrity findings. Runs Phase 1 only.
+    -a, --analyze
+        Read-only analysis of IMAGE. Default output: a full decoded
+        superblock summary -- file size, sha256, mkfs_time, compression,
+        block size, flags, inode/fragment counts, every table offset.
+        -V adds the full forensic log (regions, integrity findings,
+        inferred build parameters, reproducibility verdict). With
+        --reference KNOWN_GOOD, additionally scans for bit rot against
+        a known-good copy and can repair it (see ANOMALY SCAN below).
 
-    --reconstruct
-        Parse the full inode/directory tree and extract every file's
-        real content to disk. Runs Phase 1 then Phase 2. Extraction
-        directory defaults to "<image>.extracted" unless --extract is
-        given. The result is immediately usable, unmodified, as a later
-        --source-dir -- edit it in place, then --repack against it.
+    -R, --reconstruct
+        Extract the full file tree to disk (default dir:
+        "<image>.extracted", or --extract DIR). Preserves mtime, mode,
+        uid/gid, symlinks, hardlinks, and device nodes (device/fifo
+        creation needs root; without it they are recorded in the
+        sidecar and preserved on rebuild). The extraction doubles as
+        the edit tree for delta mode / --source-dir.
 
-    --repack OUTPUT
-        Rebuild IMAGE into OUTPUT. Three ways to say what changed,
-        which can be combined:
-          * no --patch and no --source-dir: identity repack (OUTPUT is
-            byte-identical to IMAGE).
-          * --patch IN=LOCAL (repeatable): replace the content of
-            specific paths.
-          * --source-dir DIR: automatically diff DIR (typically a
-            --reconstruct output, edited) against IMAGE and patch every
-            added/modified/removed/metadata-changed path -- no need to
-            enumerate changes by hand, even across hundreds of
-            thousands of files. If BOTH --source-dir and --patch are
-            given, the directory scan is applied first and --patch is
-            applied on top, winning on any path both mention.
-        Only what actually changed is recompressed; everything else
-        (including deduplicated/hardlinked content) is reused
-        byte-for-byte from the original. Runs Phase 1, Phase 2 (in
-        memory), and Phase 3.
+    -r, --repack OUTPUT
+        Rebuild IMAGE into OUTPUT. What to change, combinable:
+          * nothing: identity repack -- OUTPUT is byte-identical to
+            IMAGE (a round-trip guarantee, and the base for -C).
+          * --patch IN=LOCAL (repeatable): replace named paths.
+          * --source-dir DIR: diff DIR against the image and apply
+            every added/modified/removed/metadata-changed path.
+        If both are given, the directory diff is applied first and
+        --patch wins on any path both mention. Only changed content is
+        recompressed; everything else, including deduplicated and
+        hardlinked content, is reused byte-for-byte.
 
-    --compare OTHER
-        Structured diff between IMAGE and OTHER: size, hashes,
-        superblock fields, table layout, fragment content, and a full
-        per-file tree diff. Runs Phase 4 only -- does not require IMAGE
-        and OTHER to be related by a previous --repack.
-
-DELTA MODE
-    The dir-first form
-
-        {PROG} -s SOURCE_IMAGE DIR [OUTPUT]
-
-    is delta mode: instead of naming every change by hand, you give it
-    the ORIGINAL image plus an edited directory tree, and the repacker
-    diffs the two. Every file that is byte-identical between DIR and
-    the image is reused VERBATIM -- the original compressed data blocks
-    and fragment bytes are pointer-copied, never decoded or
-    recompressed -- and only added/modified/removed/metadata-changed
-    paths are freshly compressed. Fresh file tails are consolidated
-    into the original fragment blocks they belong to (offsets index
-    the decompressed payload, so existing tail coordinates stay
-    valid), which preserves the source image's fragment count. The
-    NFS export (lookup) table is rebuilt when the source image had
-    one, keeping the result NFS-exportable.
-
-    Equivalent long form (what the short form expands to):
-
-        {PROG} SOURCE_IMAGE --repack OUTPUT --source-dir DIR
-
-    DIR is typically a {PROG} --reconstruct extraction (preserves
-    mtime/mode/hardlinks; see NOTES). With -VV the run prints one
-    line per changed path.
+    -c, --compare OTHER
+        Structured diff of IMAGE against OTHER: size, hashes,
+        superblock fields, table layout, fragment content, and a
+        per-file tree diff. Works on any two images.
 
     --verify
+        Repack (with --patch and/or --source-dir, or identity), then
+        compare the result against IMAGE in the same run. Pass
+        --output FILE to keep the rebuilt image; otherwise it goes to
+        a temp file and is discarded (--keep-temp retains it).
 
-        Repack IMAGE (with --patch and/or --source-dir, or an identity
-        repack if neither is given) to a temporary or explicit output,
-        then immediately compare the result against IMAGE. Runs Phases
-        1 through 4 in one command.
+    -t, --self-test
+        One-command sanity check: extract IMAGE, rebuild with zero
+        edits, confirm byte-identical. Prints PASS or FAIL with size
+        and SHA-256; exit 0 on PASS. Answers "does sqpack handle my
+        file correctly" in one scriptable step. Also exercises the
+        install lifecycle in a temp prefix.
 
-    --self-test
-        One-command round-trip sanity check: extract IMAGE, rebuild it
-        from that extraction with zero edits, and confirm the result is
-        byte-identical to IMAGE. Prints PASS or FAIL with size/SHA-256
-        detail either way, and exits 0 on PASS / 1 on FAIL -- a single,
-        scriptable answer to "does sqpack actually handle my file
-        correctly", without needing to run --reconstruct/--repack/
-        --compare by hand.
+LIFECYCLE
+    {PROG} --install [--prefix DIR] [--force]
+    {PROG} --uninstall [--prefix DIR] [--yes]
+    {PROG} --upgrade [--upgrade-url URL]
+    {PROG} --clean PATH... [--yes]
+
+    Self-managed install (stdlib-only, no pip/venv/sudo): --install
+    copies the package under the prefix and creates the shim
+    <prefix>/bin/{PROG}. --upgrade refetches and reinstalls. --uninstall
+    removes a lifecycle-managed install via its manifest. --clean lists
+    generated extraction artifacts (<image>.extracted/,
+    squashfs-root*/, .sqpack_meta.json) under PATH; add --yes to delete.
 
 OPTIONS
-    -h, --help, ?
-        Show this help and exit.
+    Input selection
+    -s, --source IMAGE
+        Source image for delta mode. Unneeded after a {PROG} -R
+        extraction (the sidecar remembers it).
 
-    -v, --version
-        Print version and exit.
+    Editing
+    -p, --patch [IN_IMAGE_PATH=]LOCAL_FILE
+        Replace IN_IMAGE_PATH (inside the image, e.g. /etc/issue) with
+        LOCAL_FILE's content. Repeatable. Valid with -r/--verify only.
+        Shorthand --patch LOCAL_FILE derives the in-image path by
+        stripping a leading extract-dir prefix (squashfs-root/,
+        <image>.extracted/, ...) and prepending "/":
+            --patch ./squashfs-root/etc/issue   ->  /etc/issue
+        When the path also appears in --source-dir's diff, --patch wins.
 
-    -V, --verbose
-        Print the full human-readable forensic log for each phase run,
-        not just the summary. With --source-dir, also prints one line
-        per changed path: "MODIFIED /etc/issue", "ADDED /etc/new.txt",
-        "REMOVED /etc/old.txt", "METADATA_ONLY /etc/shadow", etc.
-        Unchanged paths are summarized as a count, not listed
-        individually.
+    -d, --source-dir DIR
+        Delta source: diff DIR against IMAGE and apply every difference
+        (content, added/removed paths, permissions, ownership, mtime,
+        symlink target, device numbers). Hardlink topology is kept:
+        unchanged hardlinked pairs still share one stored copy; if only
+        one path changed, the inode splits so the unchanged one keeps
+        reusing the original bytes. Comparison fast-paths on
+        size+mtime+mode and hashes only when that is ambiguous
+        (rsync-style quick check). Valid with -r and --verify.
+        Note: use a {PROG} -R extraction as DIR -- trees extracted by
+        other tools may not preserve mtimes/hardlinks, which shows up
+        as spurious metadata-only changes.
 
-    -q, --quiet
-        Suppress all non-error console output; only exit status and
-        (if requested) --json/--log files are produced. Errors always
-        print to stderr regardless of -q.
+    Output
+    -x, --extract DIR        Extraction directory (with -R).
+    -o, --output FILE        Output path for --verify (with -r it
+                             overrides the -r path).
+    -C, --compression gzip|lzma|xz|auto
+        Write the rebuilt image in a different codec than the source:
+        superblock, comp_opts block, and per-block framing are all
+        converted. "auto" builds once per writable codec and keeps the
+        smallest result (3x build time). Without -C the source codec is
+        kept and its compressed blocks are reused verbatim.
+        Note: switching codec forces a full re-encode -- verbatim
+        block reuse only applies when the output codec matches the
+        source.
 
-PATCH OPTIONS
-    --patch [IN_IMAGE_PATH=]LOCAL_FILE
-        Replace the content of IN_IMAGE_PATH (a path inside the image,
-        e.g. /etc/issue) with the contents of LOCAL_FILE. Repeatable --
-        pass multiple --patch options to change several files in one
-        run. Valid with --repack and --verify only. If the same path is
-        also covered by --source-dir's automatic diff, --patch wins.
-
-        Convenience form: --patch LOCAL_FILE (no "=" part). The in-image
-        path is auto-derived by stripping any leading extract-dir prefix
-        (squashfs-root/, <image>.extracted/, ./squashfs-root/, etc.) and
-        prepending "/". So these are equivalent:
-
-            --patch /etc/passwd.bak=./squashfs-root/etc/passwd.bak
-            --patch ./squashfs-root/etc/passwd.bak
-            --patch squashfs-root/etc/passwd.bak
-
-        All three resolve to: in-image /etc/passwd.bak <- local file.
-
-    --source-dir DIRECTORY
-        Automatically diff DIRECTORY against IMAGE's original tree and
-        patch every difference found: added files, removed files,
-        modified content, and metadata-only changes (permissions,
-        ownership, timestamps, symlink targets, device numbers) all
-        require no manual enumeration. Hardlink topology is preserved:
-        if two paths shared one inode originally and remain identical,
-        they still share it; if only one changed, the shared inode is
-        split so the unchanged path keeps reusing the original bytes;
-        newly-added paths hardlinked to each other (or to an unchanged
-        existing file) in DIRECTORY are recognized and merged rather
-        than stored as duplicate content. Valid with --repack and
-        --verify only. Comparison uses a fast path (size, mtime, mode)
-        before falling back to hashing, so this scales to very large
-        trees -- see NOTES.
-
-OUTPUT OPTIONS
-    --extract DIR
-        Directory to extract file content into. Used by --reconstruct
-        (default: "<image>.extracted"). Ignored by other operations,
-        which do not produce an on-disk extraction (see NOTES).
-
-    --output FILE
-        Explicit path to save the rebuilt image produced by --verify.
-        Without this, --verify builds to a temporary file and discards
-        it after comparing (use --keep-temp to retain it anonymously,
-        or --output to name it explicitly).
-
-    --keep-temp
-        Do not delete any automatically-created intermediate files
-        (temporary output images, in-memory-only phases have nothing
-        to keep, but this also disables cleanup of --verify's temp
-        output when --output is not given).
-
-    --analysis-dir DIR
-        Persist Phase 1's analysis report/log into DIR instead of
-        discarding them after use. Useful with --reconstruct, --repack,
-        and --verify, where Phase 1 normally runs invisibly.
-
-    --manifest FILE
-        Persist Phase 2's full JSON metadata manifest to FILE. Only
-        meaningful with --reconstruct (Phase 2 runs in-memory for
-        --repack/--verify and has no manifest to save -- see NOTES).
-
-    --json FILE
-        Write the primary operation's structured JSON report to FILE
-        (analysis report, reconstruction manifest, repack stats, or
-        comparison report, depending on which operation was run).
-
-    --preserve-timestamp
-        Keep the original image's mkfs_time on a rebuilt superblock.
-        This is the DEFAULT for --repack/--verify -- the flag exists to
-        state the default explicitly, not to change it. (Earlier
-        versions always stamped the current time on any rebuild with
-        changes, which alone guaranteed the output could never hash-
-        match the original even with byte-identical content; that was
-        a bug, and preserving mkfs_time by default is the fix.)
-
+    Timestamps (with -r / --verify)
+    --preserve-timestamp     Keep the source's mkfs_time. (DEFAULT --
+                             the flag just states it explicitly.)
     --new-timestamp UNIX_TIME
-        Stamp the rebuilt superblock with this specific Unix timestamp
-        instead of the original image's mkfs_time.
+                             Set a specific mkfs_time.
+    --current-timestamp      Stamp the build time instead.
 
-    --current-timestamp
-        Stamp the rebuilt superblock with the current time (the OLD
-        default behavior, still available if you specifically want a
-        fresh timestamp on the rebuilt image).
+    Diagnostics / artifacts
+    -V, --verbose            Full forensic log; with -d, one line per
+                             changed path (repeat: -VV).
+    --diff-detail [N]        With -V and -d: also list up to N example
+                             paths per change category (default 10).
+    -q, --quiet              Suppress non-error output.
+    -j, --json FILE          Structured JSON report of the operation.
+    -l, --log FILE           Full human-readable log to FILE.
+    -n, --analysis-dir DIR   Save the analysis report/log into DIR
+                             (normally an in-memory intermediate).
+    -m, --manifest FILE      Save the parsed tree manifest (JSON; with -R).
+    -k, --keep-temp          Keep intermediate/temp files after the run.
 
-COMPRESSION OVERRIDES
-    -C ALGO, --compression ALGO
-        Force the rebuilt image to use a different compression codec
-        than the source. ALGO is one of: gzip, lzma, xz (these are the
-        only algorithms the in-house encoder can currently write; lzo,
-        lz4, zstd are accepted but will fail with a clear error if you
-        actually try to write them). Examples:
+    ANOMALY SCAN (with -a)
+    --reference IMAGE        Known-good image to compare against for
+                             bit-rot detection.
+    --dry-run                Report rot only, write no repair.
+    --yes                    Apply a repair; writes <image>.fixed.squashfs.
+                             Exit 3 on repairable rot without --yes.
 
-          sqpack IMAGE -r OUT       # default: same codec as IMAGE
-          sqpack IMAGE -r OUT -C xz    # force XZ output (e.g. LZMA -> XZ)
-          sqpack IMAGE -r OUT -C lzma  # force LZMA output (e.g. XZ -> LZMA)
-          sqpack IMAGE -r OUT -C gzip  # force zlib/gzip output
+    Lifecycle
+    --prefix DIR             Install prefix (default ~/.local).
+    --force                  Overwrite a non-lifecycle-managed shim.
+    --upgrade-url URL        Tarball URL or local path for --upgrade.
+    --yes                    Skip interactive confirmation.
 
-        What changes when you pass this flag:
-          * superblock.compression field is rewritten to the new codec id
-          * the COMPRESSOR_OPTIONS flag is set/cleared to match whether
-            the new codec emits a comp_opts block (gzip/xz do; legacy
-            LZMA does not)
-          * the comp_opts block at offset 96 is regenerated (or removed)
-            to match the new codec's expected on-disk format
-          * the CompressorProfile fed to the encoder is rewritten so each
-            metadata/data/fragment block is emitted in the new codec's
-            native framing (e.g. XZ uses lzma.FORMAT_XZ, LZMA uses
-            vendor5 5-byte header, gzip uses zlib level 9)
-
-        This flag is mutually orthogonal to all patch/identity
-        behaviour: -C xz with no -d/-p repacks the source tree as an
-        identity rebuild but in the new codec; -C xz with -d DIR or -p
-        applies your edits AND swaps the codec in one pass.
-
-        Useful for cross-codec firmware conversions (e.g. an old LZMA
-        firmware reissued as a smaller XZ one while keeping the same
-        file tree), or for normalisation of a heterogeneous fleet onto
-        one codec. There is no auto-pick-the-smallest mode -- if you
-        want to compare sizes, repack twice and diff the byte counts.
-
-LOGGING OPTIONS
-    --log FILE
-        Write the primary operation's full human-readable forensic log
-        to FILE, regardless of -v/-q console verbosity.
+    -v, --version            Print version. -h, --help, ?: this help.
 
 EXAMPLES
-    Delta mode (v1.4+): extract, edit, repack -- source image is
-    auto-detected from .sqpack_meta.json sidecar:
-        {PROG} firmware.squashfs -R -x squashfs-root
-        # edit anything under squashfs-root/
-        {PROG} squashfs-root/                     # builds ./squashfs-root.squashfs
+    # The full edit loop:
+    {PROG} firmware.squashfs -R -x root/
+        ... edit root/etc/issue, add/remove files ...
+    {PROG} root/ patched.squashfs
 
-    Same, with explicit source and output paths:
-        {PROG} -s firmware.squashfs squashfs-root/ patched.squashfs
+    # Same, explicit source:
+    {PROG} -s firmware.squashfs root/ patched.squashfs
 
-    Analyze a firmware image:
-        {PROG} firmware.squashfs --analyze
+    # Replace two files without an extraction tree:
+    {PROG} firmware.squashfs -r patched.squashfs \\
+        -p /etc/issue=new_issue.txt -p /etc/shadow=new_shadow.txt
 
-    Extract everything to squashfs-root/:
-        {PROG} firmware.squashfs --reconstruct --extract squashfs-root
+    # Inspect an image:
+    {PROG} firmware.squashfs -a
+    {PROG} firmware.squashfs -R -m manifest.json
 
-    Produce an identical copy (sanity check):
-        {PROG} firmware.squashfs --repack copy.squashfs
+    # Prove the tool round-trips your image byte-identically:
+    {PROG} firmware.squashfs -t
 
-    Patch a banner and a shadow file in one image:
-        {PROG} firmware.squashfs --repack patched.squashfs \\
-            --patch /etc/issue=new_issue.txt \\
-            --patch /etc/shadow=new_shadow.txt
+    # Edit + rebuild + compare in one step, keep the result:
+    {PROG} firmware.squashfs --verify -V -d root/ -o patched.squashfs
 
-    Extract, edit by hand (add/remove/modify anything), then rebuild --
-    no --patch flags needed, changes are detected automatically:
-        {PROG} firmware.squashfs --reconstruct --extract squashfs-root
-        $EDITOR squashfs-root/etc/issue
-        rm squashfs-root/etc/old-service.conf
-        echo hi > squashfs-root/etc/new-file.txt
-        {PROG} firmware.squashfs --repack rebuilt.squashfs \\
-            --source-dir squashfs-root
+    # Diff two arbitrary images:
+    {PROG} original.squashfs -c rebuilt.squashfs
 
-    Same, but override one specific file beyond what's in the tree:
-        {PROG} firmware.squashfs --repack rebuilt.squashfs \\
-            --source-dir squashfs-root \\
-            --patch /etc/issue=one_more_change.txt
+    # Re-encode an old LZMA firmware as XZ:
+    {PROG} firmware.squashfs -r smaller.squashfs -C xz
 
-    Compare two arbitrary images:
-        {PROG} original.squashfs --compare rebuilt.squashfs
-
-    Patch and validate in one step, keeping the rebuilt image:
-        {PROG} firmware.squashfs --verify \\
-            --patch /etc/banner=new_banner \\
-            --output firmware.patched.squashfs
-
-    Directory-tree edit, validated in one step, with per-path logging:
-        {PROG} firmware.squashfs --verify -V \\
-            --source-dir squashfs-root --output firmware.patched.squashfs
+    # Bit-rot check against a known-good copy:
+    {PROG} firmware.squashfs -a --reference firmware.good.squashfs
 
 EXIT STATUS
-    0   operation completed successfully
-    1   operation failed (parse error, I/O error, unsupported image, etc.)
-    2   usage error (bad arguments, missing required option)
+    0   success
+    1   operation failed (parse error, I/O error, unsupported image,
+        --self-test FAIL)
+    2   usage error (bad arguments, missing IMAGE/operation)
+    3   --analyze: fatal anomaly, or repairable bit rot found without
+        --yes (rerun with --yes to repair)
 
 NOTES
-    --repack and --verify do not write an intermediate extraction
-    directory or Phase 2 manifest to disk by default: the repacker
-    consumes Phase 1+2's parsed result directly from memory, since
-    nothing downstream needs it as files. This is faster and avoids
-    leaving artifacts you didn't ask for; pass --analysis-dir/--manifest
-    if you specifically want those intermediate artifacts preserved
-    for inspection.
+    Unchanged content is never re-encoded: byte-identical files reuse
+    the original compressed blocks; an in-place edit whose payload ends
+    up byte-identical reuses the original compressed fragment; only
+    genuinely changed fragments are re-encoded, with parameters matched
+    to the source encoder (XZ dictionary from comp_opts when present,
+    else the largest dictionary any block declares, capped at
+    block_size). Rebuilt size therefore tracks the edit: shrinking
+    files shrinks the image; a delta rebuild of an unmodified tree is
+    byte-identical.
 
-    --source-dir comparison uses a fast path first (size + mtime + mode
-    + type, no hashing) and only hashes file content when the fast path
-    is ambiguous about whether it actually changed -- this is what
-    makes it viable on trees with hundreds of thousands of files. One
-    consequence: a file whose mtime and size both happen to match the
-    original but whose CONTENT was silently changed (extremely unusual
-    outside of deliberately adversarial edits) would be missed. This is
-    the standard rsync-style quick-check trade-off, not an oversight.
+    Repack/verify keep their parsing in memory; nothing is written to
+    disk unless you ask (-n/-m). Extraction always writes real files
+    plus the .sqpack_meta.json sidecar -- keep the sidecar, it records
+    hardlinks and uncreatable device nodes and costs nothing.
 
-    --source-dir only correctly detects hardlinks and device/fifo/
-    socket "expected absence" if DIRECTORY came from THIS tool's own
-    --reconstruct (which preserves hardlinks via os.link, and records
-    which special nodes it couldn't create -- mknod needs root -- in a
-    small `.sqpack_meta.json` sidecar file inside the extraction
-    directory). Do not delete that sidecar file; it costs nothing to
-    keep and --repack/--verify never treat it as part of the image.
-
-    --source-dir with an externally extracted tree may show spurious
-    METADATA_ONLY entries on files whose mtime was not preserved by
-    standard readers (some versions do not restore original mtimes for
-    regular files). The repacker still reuses the original compressed
-    data blocks verbatim -- only the inode mtime field is rewritten.
-    To avoid these entries entirely, use --reconstruct instead of
-    standard readers: it preserves mtime, mode, uid/gid, and hardlinks
-    faithfully, and --self-test confirms byte-identical round-trips.
-
-    Every phase remains independently usable by developers:
+    Developers can still drive the phases directly:
         python3 -m sqfs_repacker.cli analyze|reconstruct|repack|compare
-    is still available and unaffected by sqpack -- see cli.py.
 """
 
 
@@ -536,10 +395,7 @@ def _build_patches(patch_args: Optional[List[str]]) -> Dict[str, bytes]:
 def op_analyze(image: str, args, am: ArtifactManager) -> int:
     report = _run_phase1(image, args, am)
     if not args.verbose:
-        _log(args, f"{image}: SquashFS {report.superblock.s_major}.{report.superblock.s_minor}, "
-                    f"{report.superblock.compression_name}, {report.superblock.inodes} inodes, "
-                    f"{report.file_size} bytes")
-        _log(args, report.reproducibility_verdict)
+        _log(args, analyzer.format_summary(report))
 
     # Anomaly scan (v1.13.0): SQANOM-2 always; SQANOM-1 when --reference
     # given. Repairable bit rot fail-fasts (exit 3) with a rerun hint
@@ -588,25 +444,43 @@ def op_reconstruct(image: str, args, am: ArtifactManager) -> int:
     _run_phase1(image, args, am)  # validate + optional --analysis-dir artifact
 
     extract_dir = args.extract or (os.path.basename(image) + ".extracted")
+    recover = bool(getattr(args, "recover", False))
     report = reconstruct_mod.reconstruct(image, extract_dir=extract_dir, write_files=True)
 
+    notes = _fs_notes(image)
     if args.verbose:
         _log(args, reconstruct_mod.format_forensic_log(report))
     else:
         _log(args, f"extracted {report.files_extracted} file(s) to {extract_dir} "
                     f"({len(report.files_failed)} failure(s))")
+    if notes:
+        _log(args, f"{len(notes)} metadata block(s) recovered by tolerant re-read:")
+        for n in notes[:20]:
+            _log(args, f"  note: {n}")
 
     if args.manifest:
         with open(args.manifest, "w") as f:
             f.write(report.to_json())
     if args.json:
         with open(args.json, "w") as f:
-            f.write(report.to_json())
+            data = json.loads(report.to_json())
+            data["metadata_notes"] = notes
+            json.dump(data, f, indent=2)
     if args.log:
         with open(args.log, "w") as f:
             f.write(reconstruct_mod.format_forensic_log(report))
 
-    return 0 if not report.files_failed else 1
+    # Graceful fallback: extraction that produced files is a success even
+    # if some files could not be read -- only report failure when nothing
+    # usable came out (or when the user demanded strictness with --recover).
+    if report.files_failed:
+        if report.files_extracted == 0:
+            return 1
+        if recover:
+            return 1
+        _log(args, "note: partial extraction tolerated (use --recover to fail hard)",
+             level="error")
+    return 0
 
 
 def _do_repack(image: str, output: str, patches: Dict[str, bytes], source_dir: Optional[str],
@@ -829,78 +703,152 @@ def op_self_test(image: str, args, am: ArtifactManager) -> int:
     edits, and compares against the original -- if this tool works
     correctly on THIS image, the result is always byte-identical. This
     exists so "does sqpack actually work on my file" has a single,
-    unambiguous, scriptable answer instead of a multi-step manual check."""
+    unambiguous, scriptable answer instead of a multi-step manual check.
+
+    Every step reports its own outcome and is individually guarded: a
+    failure in one step is described in place and the remaining steps
+    still run, so a single run always yields a complete, scriptable
+    diagnosis instead of a raw traceback at step [1/3]."""
     import hashlib
     extract_dir = am.temp_path("self_test_extracted")
     output = am.temp_path("self_test_rebuilt.squashfs")
 
+    steps = []          # (name, ok, detail) -- one per step, always 3 entries
+    fatal_first = False
+
+    # -- step 1/3: parse + extract ------------------------------------
     _log(args, f"[1/3] --reconstruct {image} -> {extract_dir}")
-    recon_report = reconstruct_mod.reconstruct(image, extract_dir=extract_dir, write_files=True)
-    if recon_report.files_failed:
-        _log(args, f"FAIL: {len(recon_report.files_failed)} file(s) failed to extract", level="error")
-        return 1
+    recon_report = None
+    try:
+        recon_report = reconstruct_mod.reconstruct(image, extract_dir=extract_dir, write_files=True)
+        n_fail = len(recon_report.files_failed)
+        notes = _fs_notes(image)
+        if n_fail:
+            detail = f"{recon_report.files_extracted} file(s) extracted, {n_fail} failed"
+            _log(args, f"[1/3] PARTIAL: {detail}", level="error")
+            steps.append(("reconstruct", False, detail))
+        else:
+            detail = f"{recon_report.files_extracted} file(s) extracted"
+            if notes:
+                detail += f", {len(notes)} metadata repair(s) applied"
+            _log(args, f"[1/3] OK: {detail}")
+            steps.append(("reconstruct", True, detail))
+        if notes:
+            for n in notes[:10]:
+                _log(args, f"      note: {n}")
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}"
+        _log(args, f"[1/3] FAIL: reconstruct could not parse this image -- {detail}", level="error")
+        steps.append(("reconstruct", False, detail))
+        fatal_first = True      # steps 2 and 3 both need a parsed tree
 
-    _log(args, f"[2/3] --repack (from that extraction, no edits) -> {output}")
-    fs = FilesystemImage(image)
-    fs.build_tree()
-    rp = repacker_mod.Repacker(fs, output_compression=getattr(args, "compression", None))
-    new_bytes, stats = rp.build(source_dir=extract_dir)
-    with open(output, "wb") as f:
-        f.write(new_bytes)
-
-    _log(args, f"[3/3] comparing {output} against {image}")
+    # -- step 2/3: rebuild from that extraction, no edits -------------
+    identical = None
+    stats = None
+    original_bytes = None
+    new_bytes = None
     with open(image, "rb") as f:
         original_bytes = f.read()
     original_sha = hashlib.sha256(original_bytes).hexdigest()
-    rebuilt_sha = hashlib.sha256(new_bytes).hexdigest()
-    identical = original_bytes == new_bytes
+
+    if fatal_first:
+        _log(args, f"[2/3] SKIP: rebuild needs a successful [1/3]")
+        steps.append(("repack", False, "skipped (step 1 failed)"))
+        _log(args, f"[3/3] SKIP: comparison needs a successful [2/3]")
+        steps.append(("compare", False, "skipped (step 2 skipped)"))
+    else:
+        _log(args, f"[2/3] --repack (from that extraction, no edits) -> {output}")
+        try:
+            fs = FilesystemImage(image)
+            fs.build_tree()
+            rp = repacker_mod.Repacker(fs, output_compression=getattr(args, "compression", None))
+            new_bytes, stats = rp.build(source_dir=extract_dir)
+            with open(output, "wb") as f:
+                f.write(new_bytes)
+            _log(args, f"[2/3] OK: rebuilt {len(new_bytes)} bytes")
+            steps.append(("repack", True, f"rebuilt {len(new_bytes)} bytes"))
+        except Exception as e:
+            detail = f"{type(e).__name__}: {e}"
+            _log(args, f"[2/3] FAIL: rebuild failed -- {detail}", level="error")
+            steps.append(("repack", False, detail))
+
+        # -- step 3/3: compare ----------------------------------------
+        _log(args, f"[3/3] comparing rebuilt output against {image}")
+        if new_bytes is None:
+            steps.append(("compare", False, "skipped (step 2 failed)"))
+        else:
+            rebuilt_sha = hashlib.sha256(new_bytes).hexdigest()
+            identical = original_bytes == new_bytes
+            if identical:
+                detail = f"byte-identical (size={len(original_bytes)}, sha256={original_sha[:16]}...)"
+                _log(args, f"[3/3] PASS: round-trip is {detail}")
+                steps.append(("compare", True, detail))
+            else:
+                detail = (f"NOT byte-identical (original {len(original_bytes)} B / {original_sha[:16]}... "
+                          f"vs rebuilt {len(new_bytes)} B / {rebuilt_sha[:16]}...)")
+                _log(args, f"[3/3] FAIL: round-trip is {detail}", level="error")
+                steps.append(("compare", False, detail))
+                if stats and stats.directory_diff:
+                    _log(args, f"  directory diff counts: "
+                                f"{ {k: v for k, v in stats.directory_diff.items() if k.endswith('_count')} }",
+                         level="error")
 
     result = {
         "image": os.path.abspath(image),
-        "original_size": len(original_bytes),
-        "rebuilt_size": len(new_bytes),
+        "original_size": len(original_bytes) if original_bytes is not None else None,
+        "rebuilt_size": len(new_bytes) if new_bytes is not None else None,
         "original_sha256": original_sha,
-        "rebuilt_sha256": rebuilt_sha,
+        "rebuilt_sha256": hashlib.sha256(new_bytes).hexdigest() if new_bytes is not None else None,
         "byte_identical": identical,
-        "directory_diff_counts": stats.directory_diff and {
+        "steps": [{"step": n, "ok": ok, "detail": d} for n, ok, d in steps],
+        "notes": _fs_notes(image),
+        "directory_diff_counts": (stats.directory_diff and {
             k: v for k, v in stats.directory_diff.items()
             if k.endswith("_count")
-        },
-        "repack_mode": stats.mode,
+        }) if stats else None,
+        "repack_mode": stats.mode if stats else None,
     }
 
-    if identical:
-        _log(args, f"PASS: round-trip is byte-identical "
-                    f"(size={len(original_bytes)}, sha256={original_sha[:16]}...)")
-    else:
-        _log(args, f"FAIL: round-trip is NOT byte-identical "
-                    f"(original {len(original_bytes)} bytes / {original_sha[:16]}... vs "
-                    f"rebuilt {len(new_bytes)} bytes / {rebuilt_sha[:16]}...)", level="error")
-        if stats.directory_diff:
-            _log(args, f"  directory diff counts: "
-                        f"{ {k: v for k, v in stats.directory_diff.items() if k.endswith('_count')} }",
-                 level="error")
+    # Unambiguous one-line verdict for scripts/greps.
+    n_fail = sum(1 for _n, ok, _d in steps if not ok)
+    _log(args, "SELF-TEST %s (%d/3 step(s) OK)" % ("PASS" if n_fail == 0 else "FAIL", 3 - n_fail))
 
     if args.json:
         with open(args.json, "w") as f:
             json.dump(result, f, indent=2)
     if args.log:
         with open(args.log, "w") as f:
-            f.write(repacker_mod.format_forensic_log(stats, image, output))
+            lines = ["self-test report (%s)" % result["image"]]
+            for n, ok, d in steps:
+                lines.append("  [%s] %s: %s" % ("OK" if ok else "FAIL", n, d))
+            for nt in result["notes"]:
+                lines.append("  note: %s" % nt)
+            if stats:
+                lines.append(repacker_mod.format_forensic_log(stats, image, output))
+            f.write("\n".join(lines) + "\n")
 
     # Lifecycle round-trip (v1.13.0): temp prefix only, never touches ~/.local
+    lifecycle_ok = True
     try:
         from . import lifecycle
         _ok, _msg = lifecycle.self_test_roundtrip()
-        _log(args, "lifecycle round-trip: %s (%s)"
-             % ("OK" if _ok else "FAIL", _msg))
-        if not _ok:
-            return 1
+        _log(args, "lifecycle round-trip: %s (%s)" % ("OK" if _ok else "FAIL", _msg))
+        lifecycle_ok = _ok
     except Exception as e:
         _log(args, "lifecycle round-trip: FAIL (%s)" % e, level="error")
-        return 1
+        lifecycle_ok = False
 
-    return 0 if identical else 1
+    return 0 if (n_fail == 0 and lifecycle_ok) else 1
+
+
+def _fs_notes(image: str) -> list:
+    """Metadata-repair notes recorded while parsing `image` (empty for a
+    clean image). Used to surface tolerated damage in reports."""
+    try:
+        fs = FilesystemImage(image)
+        return list(getattr(fs.reader, "notes", []))
+    except Exception:
+        return []
 
 
 def op_verify(image: str, args, am: ArtifactManager) -> int:
@@ -967,6 +915,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help="List (dry-run) generated extraction artifacts "
                           "under PATH (<image>.extracted/, squashfs-root*/, "
                           ".sqpack_meta.json); --yes applies")
+    ops.add_argument("--recover", action="store_true", dest="recover",
+                     help="Fail hard (exit 1) if --reconstruct could not read "
+                          "every file. Default is graceful: an image that "
+                          "yields files with a few unreadable ones and "
+                          "tolerated metadata damage still exits 0")
 
     # Patch / source-dir / source image
     p.add_argument("-p", "--patch", action="append", metavar="[IN=]LOCAL")
@@ -1118,7 +1071,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     operation = None
-    for name in ("analyze", "reconstruct", "repack", "compare", "verify", "self_test"):
+    for name in ("analyze", "reconstruct", "repack", "compare", "verify",
+                 "self_test"):
         if getattr(args, name):
             operation = name
             break

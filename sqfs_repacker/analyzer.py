@@ -351,6 +351,56 @@ def analyze(path: str) -> AnalysisReport:
     )
 
 
+def format_summary(report: AnalysisReport) -> str:
+    """Compact superblock summary -- the `--analyze` default output.
+
+    Every superblock field, one per line, stable label column so the
+    output stays greppable/scannable. No inference sections, no
+    reproducibility verdict (those live in the `-V` forensic log and
+    the `-j` JSON report).
+    """
+    sb = report.superblock
+    invalid = C.SQUASHFS_INVALID_BLK
+    lines: List[str] = []
+    a = lines.append
+
+    a(f"{report.source_path}: SquashFS {sb.s_major}.{sb.s_minor}, "
+      f"{sb.compression_name}, {sb.inodes} inodes, {report.file_size} bytes")
+
+    def kv(label: str, value) -> None:
+        a(f"  {label:<21}: {value}")
+
+    kv("file_size", f"{report.file_size} bytes "
+                    f"({report.file_size / 1048576:.2f} MiB)")
+    kv("sha256", report.sha256)
+    kv("mkfs_time", f"{sb.mkfs_time} ({sb.mkfs_time_iso})")
+    kv("block_size", f"{sb.block_size} (block_log {sb.block_log})")
+    kv("compression", f"id={sb.compression} -> {sb.compression_name}")
+    flag_names = ", ".join(sb.active_flag_names) if sb.active_flag_names else "none"
+    kv("flags", f"0x{sb.flags:04x} ({flag_names})")
+    kv("inodes", sb.inodes)
+    kv("fragments", sb.fragments)
+    kv("no_ids", sb.no_ids)
+    kv("root_inode", f"0x{sb.root_inode:016x} (block={sb.root_inode >> 16}, "
+                     f"offset={sb.root_inode & 0xffff})")
+    kv("bytes_used", sb.bytes_used)
+    kv("inode_table_start", sb.inode_table_start)
+    kv("directory_table_start", sb.directory_table_start)
+    kv("fragment_table_start",
+       sb.fragment_table_start if sb.fragment_table_start != invalid else "(none)")
+    kv("lookup_table_start",
+       f"{sb.lookup_table_start} (NFS export table)"
+       if sb.lookup_table_start != invalid else "(none / not exported)")
+    kv("id_table_start",
+       sb.id_table_start if sb.id_table_start != invalid else "(none)")
+    kv("xattr_id_table_start",
+       sb.xattr_id_table_start if sb.xattr_id_table_start != invalid else "(none)")
+    kv("compressor_options", "present" if sb.has_compressor_options else "(none)")
+    if sb.trailing_bytes:
+        kv("trailing_bytes", sb.trailing_bytes)
+    return "\n".join(lines)
+
+
 def format_forensic_log(report: AnalysisReport) -> str:
     """Human-readable verbose forensic log (requirement #10)."""
     sb = report.superblock
